@@ -107,6 +107,7 @@ const PING_INTERVAL_MS = 25_000;
 // A 20s threshold leaves room for the previous update's acknowledgement and
 // sends within 45s of the last data frame (excluding timer/network stalls).
 const MUTE_KEEPALIVE_IDLE_MS = 20_000;
+const MUTE_KEEPALIVE_MAX_MS = 5 * 60_000;
 const MUTE_KEEPALIVE_EVENT_PREFIX = 'mute_keepalive_';
 // Gateway routes share one client protocol, including translated Qwen routes.
 // Only these known OpenAI GA routes have partial session.update semantics.
@@ -559,6 +560,7 @@ export class RealtimeVoiceSession {
   private cancelHandshakeRead?: () => void;
   private startedAt = 0;
   private muted = false;
+  private mutedSince?: number;
   private muteKeepalive?: { lastDataAt: number; rejected?: boolean };
   private inputAudioMs = 0;
   private acceptAudioAfterMs = 0;
@@ -1017,9 +1019,11 @@ export class RealtimeVoiceSession {
   }
   private keepMutedSocketAlive(socket: WebSocket): void {
     const keepalive = this.muteKeepalive;
+    const now = performance.now();
     if (
-      !this.muted || !keepalive || keepalive.rejected ||
-      performance.now() - keepalive.lastDataAt < MUTE_KEEPALIVE_IDLE_MS ||
+      this.mutedSince === undefined || !keepalive || keepalive.rejected ||
+      now - this.mutedSince >= MUTE_KEEPALIVE_MAX_MS ||
+      now - keepalive.lastDataAt < MUTE_KEEPALIVE_IDLE_MS ||
       socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 0
     ) return;
     // GA updates only the fields present; type is the required discriminator.
@@ -1060,6 +1064,9 @@ export class RealtimeVoiceSession {
   setMuted(muted: boolean): void {
     if (this.muted === muted) return;
     this.muted = muted;
+    // Once the budget runs out, let the gateway close an idle socket normally.
+    // A repeated mute command must not restart this continuous mute window.
+    this.mutedSince = muted ? performance.now() : undefined;
     this.gate?.abort();
     if (muted) {
       this.acceptAudioAfterMs = this.inputAudioMs;

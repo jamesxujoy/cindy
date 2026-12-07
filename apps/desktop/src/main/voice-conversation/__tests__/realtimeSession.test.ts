@@ -195,6 +195,38 @@ describe('muted gateway realtime keepalive', () => {
     }
   });
 
+  // 生产入口：RealtimeVoiceSession.start/setMuted；现有短时静音用例不覆盖上限。
+  // 最小失败输入：静音满 5 分钟仍发送保活；再取消静音并静音应有新的窗口；tier: unit。
+  it('caps keepalive at five minutes of continuous mute and restarts the window on a new mute', async () => {
+    vi.useFakeTimers();
+    try {
+      const { session, socket } = await muteKeepaliveFixture();
+      session.setMuted(true);
+      for (let i = 1; i <= 11; i++) {
+        await vi.advanceTimersByTimeAsync(25_000);
+        expect(socket.send).toHaveBeenCalledTimes(i);
+      }
+      session.setMuted(true);
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(socket.send).toHaveBeenCalledTimes(11);
+      await vi.advanceTimersByTimeAsync(75_000);
+      expect(socket.send).toHaveBeenCalledTimes(11);
+      expect(socket.ping).toHaveBeenCalledTimes(15);
+      expect(socket.terminate).not.toHaveBeenCalled();
+
+      session.setMuted(false);
+      session.setMuted(true);
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(socket.send).toHaveBeenCalledTimes(12);
+      await vi.advanceTimersByTimeAsync(250_000);
+      expect(socket.send).toHaveBeenCalledTimes(22);
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(socket.send).toHaveBeenCalledTimes(22);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // 生产入口：RealtimeVoiceSession.start/setMuted；最小失败输入是 Qwen 的 GA 兼容绑定
   // 或同名 BYOK 模型。仅看客户端协议/模型字符串都不足以隔离网关保活；tier: unit。
   it.each([
