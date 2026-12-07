@@ -102,6 +102,20 @@ const MAX_BUFFER = 8 * 1024 * 1024;
 const LONG_TASK_RESULT_CHARS = 600;
 /** Trailing 16 kHz mono PCM16 silence appended on mute (1400ms > 1200ms server VAD). */
 const MUTE_CLOSE_SILENCE_BYTES = 44_800;
+const PING_INTERVAL_MS = 25_000;
+// Reuse the 25s ping tick, but count only data frames for gateway idle time.
+// A 20s threshold leaves room for the previous update's acknowledgement and
+// sends within 45s of the last data frame (excluding timer/network stalls).
+const MUTE_KEEPALIVE_IDLE_MS = 20_000;
+const MUTE_KEEPALIVE_EVENT_PREFIX = 'mute_keepalive_';
+// Gateway routes share one client protocol, including translated Qwen routes.
+// Only these known OpenAI GA routes have partial session.update semantics.
+const MUTE_KEEPALIVE_MODELS = new Set([
+  'gpt-realtime-2.1',
+  'gpt-realtime-2.1-mini',
+  'gpt-realtime-2',
+  'gpt-realtime-mini',
+]);
 const OPENING_GREETING_CACHE_MAX_ENTRIES = 8;
 const OPENING_GREETING_CACHE_MIN_BYTES = 4_800; // 100ms at 24 kHz mono PCM16
 const OPENING_GREETING_CACHE_MAX_BYTES = 512 * 1024; // ~10.9s max
@@ -545,6 +559,7 @@ export class RealtimeVoiceSession {
   private cancelHandshakeRead?: () => void;
   private startedAt = 0;
   private muted = false;
+  private muteKeepalive?: { lastDataAt: number; rejected?: boolean };
   private inputAudioMs = 0;
   private acceptAudioAfterMs = 0;
   private question = false;
@@ -710,6 +725,14 @@ export class RealtimeVoiceSession {
     const binding = this.deps.connection();
     this.adapter = new RealtimeProtocolAdapter(binding.protocol);
     this.routeDiagnostics = binding.diagnostics;
+    if (
+      binding.protocol === 'openai-realtime' &&
+      binding.diagnostics?.provider === 'xd' &&
+      binding.diagnostics.credentialSource === 'gateway' &&
+      MUTE_KEEPALIVE_MODELS.has(this.deps.selection.modelId)
+    ) {
+      this.muteKeepalive = { lastDataAt: performance.now() };
+    }
     try {
       this.connectionOrigin = new URL(binding.url).origin;
     } catch {
@@ -877,6 +900,7 @@ export class RealtimeVoiceSession {
         if (this.stopped) return;
         try {
           this.deps.assertCurrent();
+          if (this.muteKeepalive) this.muteKeepalive.lastDataAt = performance.now();
           const events = this.adapter.decodeEvents(raw.toString());
           this.dispatchingEvents = true;
           try {
@@ -939,10 +963,11 @@ export class RealtimeVoiceSession {
                     this.deps.assertCurrent();
                     socket.ping();
                     this.pong = setTimeout(() => this.fail('pong_timeout'), 10_000);
+                    this.keepMutedSocketAlive(socket);
                   } catch (error) {
                     this.failFromError('ping_failed', error);
                   }
-                }, 25_000);
+                }, PING_INTERVAL_MS);
               } else if (
                 !this.ready &&
                 event.type === 'error' &&
@@ -988,6 +1013,22 @@ export class RealtimeVoiceSession {
     if (encoded === null) return;
     this.deps.onWireEvent?.('send', event);
     this.socket.send(encoded);
+    if (this.muteKeepalive) this.muteKeepalive.lastDataAt = performance.now();
+  }
+  private keepMutedSocketAlive(socket: WebSocket): void {
+    const keepalive = this.muteKeepalive;
+    if (
+      !this.muted || !keepalive || keepalive.rejected ||
+      performance.now() - keepalive.lastDataAt < MUTE_KEEPALIVE_IDLE_MS ||
+      socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 0
+    ) return;
+    // GA updates only the fields present; type is the required discriminator.
+    // Do not resend the initial configuration or touch the input audio buffer.
+    this.send({
+      type: 'session.update',
+      event_id: MUTE_KEEPALIVE_EVENT_PREFIX + crypto.randomUUID(),
+      session: { type: 'realtime' },
+    });
   }
   private startGate(): void {
     this.gate = this.deps.createAudioGate?.();
@@ -1084,6 +1125,15 @@ export class RealtimeVoiceSession {
       const errorCode = safeDiagToken(e.error?.code);
       const errorType = safeDiagToken(e.error?.type);
       const quotaExceeded = isRealtimeQuotaErrorPayload(e.error?.message, e.error?.code, e.error?.type);
+      if (
+        !quotaExceeded && this.muteKeepalive && e.error?.type === 'invalid_request_error' &&
+        typeof e.error.event_id === 'string' &&
+        e.error.event_id.startsWith(MUTE_KEEPALIVE_EVENT_PREFIX)
+      ) {
+        // An incompatible upstream must not make an optional heartbeat end the call.
+        this.muteKeepalive.rejected = true;
+        return;
+      }
       throw new RealtimeSessionError(quotaExceeded ? 'quota_exceeded' : 'provider_error', {
         errorCode,
         errorType,
